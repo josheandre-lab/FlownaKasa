@@ -1,3 +1,4 @@
+use sha2::Digest;
 use tempfile::TempDir;
 
 use crate::{
@@ -106,6 +107,43 @@ fn product_creation_records_opening_balance_and_survives_reopen() {
     let reopened = Database::open(database.path().to_path_buf()).expect("database reopen");
     let reopened_service = PosService::new(reopened);
     assert_eq!(reopened_service.list_products().expect("products").len(), 1);
+}
+
+#[test]
+fn database_reopens_after_legacy_windows_migration_checksum() {
+    let (_directory, database, _service) = setup();
+    let migration = include_str!("../migrations/0001_initial.sql");
+    let canonical = migration.replace("\r\n", "\n").replace('\r', "\n");
+    let legacy_windows = canonical.replace('\n', "\r\n");
+    let legacy_checksum = sha2::Sha256::digest(legacy_windows.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let connection = database.connect().expect("connection");
+    connection
+        .execute(
+            "UPDATE schema_migrations SET checksum = ?1 WHERE version = 1",
+            [&legacy_checksum],
+        )
+        .expect("legacy checksum setup");
+    drop(connection);
+
+    Database::open(database.path().to_path_buf()).expect("legacy database reopen");
+
+    let connection = database.connect().expect("connection");
+    let repaired_checksum: String = connection
+        .query_row(
+            "SELECT checksum FROM schema_migrations WHERE version = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("repaired checksum");
+    let canonical_checksum = sha2::Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(repaired_checksum, canonical_checksum);
 }
 
 #[test]

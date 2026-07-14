@@ -7,6 +7,33 @@ use crate::error::{AppError, AppResult};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 
+fn sha256_hex(content: &str) -> String {
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn canonical_migration_content(content: &str) -> String {
+    content.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn migration_checksums(content: &str) -> (String, Vec<String>) {
+    let canonical_content = canonical_migration_content(content);
+    let canonical_checksum = sha256_hex(&canonical_content);
+    let crlf_checksum = sha256_hex(&canonical_content.replace('\n', "\r\n"));
+    let raw_checksum = sha256_hex(content);
+
+    let mut accepted = vec![canonical_checksum.clone()];
+    for checksum in [raw_checksum, crlf_checksum] {
+        if !accepted.contains(&checksum) {
+            accepted.push(checksum);
+        }
+    }
+
+    (canonical_checksum, accepted)
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     path: PathBuf,
@@ -53,10 +80,7 @@ impl Database {
         )?;
 
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let expected_checksum = Sha256::digest(MIGRATION_0001.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let (expected_checksum, accepted_checksums) = migration_checksums(MIGRATION_0001);
         let applied_checksum: Option<String> = transaction
             .query_row(
                 "SELECT checksum FROM schema_migrations WHERE version = 1",
@@ -66,13 +90,22 @@ impl Database {
             .optional()?;
 
         match applied_checksum {
-            Some(checksum) if checksum != expected_checksum => {
+            Some(checksum) if !accepted_checksums.contains(&checksum) => {
                 return Err(AppError::Conflict(
                     "Uygulanmış 0001 migration dosyasının içeriği sonradan değiştirilmiş"
                         .to_owned(),
                 ));
             }
-            Some(_) => {}
+            Some(checksum) => {
+                // Eski Windows derlemeleri SQL dosyasinin CRLF satir sonlarini
+                // ozetlemisti. Kaydi platformdan bagimsiz LF ozetine tasiyoruz.
+                if checksum != expected_checksum {
+                    transaction.execute(
+                        "UPDATE schema_migrations SET checksum = ?1 WHERE version = 1",
+                        params![expected_checksum],
+                    )?;
+                }
+            }
             None => {
                 transaction.execute_batch(MIGRATION_0001)?;
                 transaction.execute(
