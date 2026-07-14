@@ -1,0 +1,127 @@
+use std::{fs, path::PathBuf, time::Duration};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
+
+use crate::error::{AppError, AppResult};
+
+const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
+
+#[derive(Debug, Clone)]
+pub struct Database {
+    path: PathBuf,
+}
+
+impl Database {
+    pub fn open(path: impl Into<PathBuf>) -> AppResult<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let database = Self { path };
+        let mut connection = database.connect()?;
+        database.migrate(&mut connection)?;
+        database.verify_foreign_keys(&connection)?;
+        database.verify_stock_balances(&connection)?;
+        Ok(database)
+    }
+
+    pub(crate) fn connect(&self) -> AppResult<Connection> {
+        let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "wal_autocheckpoint", 1_000_i64)?;
+        Ok(connection)
+    }
+
+    #[cfg(test)]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn migrate(&self, connection: &mut Connection) -> AppResult<()> {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                checksum TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            ) STRICT;",
+        )?;
+
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expected_checksum = Sha256::digest(MIGRATION_0001.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let applied_checksum: Option<String> = transaction
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match applied_checksum {
+            Some(checksum) if checksum != expected_checksum => {
+                return Err(AppError::Conflict(
+                    "Uygulanmış 0001 migration dosyasının içeriği sonradan değiştirilmiş"
+                        .to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                transaction.execute_batch(MIGRATION_0001)?;
+                transaction.execute(
+                    "INSERT INTO schema_migrations (
+                        version, name, checksum, applied_at_ms
+                     ) VALUES (
+                        1, 'initial', ?1, CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                     )",
+                    params![expected_checksum],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn verify_foreign_keys(&self, connection: &Connection) -> AppResult<()> {
+        let mut statement = connection.prepare("PRAGMA foreign_key_check")?;
+        let mut rows = statement.query([])?;
+        if rows.next()?.is_some() {
+            return Err(AppError::Conflict(
+                "Veritabanı yabancı anahtar bütünlük kontrolünü geçemedi".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_stock_balances(&self, connection: &Connection) -> AppResult<()> {
+        let inconsistent_product: Option<String> = connection
+            .query_row(
+                "SELECT p.uid
+                 FROM products p
+                 LEFT JOIN (
+                    SELECT product_id, SUM(quantity_delta_milli) AS ledger_balance
+                    FROM stock_movements
+                    GROUP BY product_id
+                 ) ledger ON ledger.product_id = p.id
+                 WHERE p.stock_qty_milli <> COALESCE(ledger.ledger_balance, 0)
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(product_uid) = inconsistent_product {
+            return Err(AppError::Conflict(format!(
+                "Stok defteri ile ürün bakiyesi uyuşmuyor: {product_uid}"
+            )));
+        }
+        Ok(())
+    }
+}

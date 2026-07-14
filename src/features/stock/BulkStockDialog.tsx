@@ -1,0 +1,13 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { Modal } from "../../components/Modal";
+import type { Product, StockMovementInput } from "../../domain/types";
+import { parseQuantityToMilli } from "../../lib/formatters";
+import { backend } from "../../services/backend";
+
+interface BulkStockDialogProps { products: Product[]; onClose: () => void; onSaved: () => Promise<void>; }
+export function BulkStockDialog({ products, onClose, onSaved }: BulkStockDialogProps) {
+  const [query, setQuery] = useState(""); const [amounts, setAmounts] = useState<Record<string,string>>({}); const [saving,setSaving]=useState(false); const [error,setError]=useState("");
+  const filtered=useMemo(()=>{const q=query.trim().toLocaleLowerCase("tr-TR");return products.filter((p)=>!q||`${p.name} ${p.barcode}`.toLocaleLowerCase("tr-TR").includes(q));},[products,query]);
+  async function submit(event:FormEvent){event.preventDefault();setError("");try{const entries=Object.entries(amounts).filter(([,value])=>value.trim()&&parseQuantityToMilli(value)>0);if(!entries.length)throw new Error("En az bir ürün için miktar girin.");setSaving(true);for(const [productUid,value] of entries){const input:StockMovementInput={productUid,movementType:"PURCHASE",quantityDeltaMilli:parseQuantityToMilli(value),idempotencyKey:crypto.randomUUID(),note:"Toplu stok girişi"};await backend.recordStockMovement(input);}await onSaved();onClose();}catch(reason){setError(reason instanceof Error?reason.message:"Toplu stok kaydedilemedi.");}finally{setSaving(false);}}
+  return <Modal description="Miktar girilmeyen ürünler değiştirilmez." onClose={onClose} title="Toplu stok girişi" width="large"><form className="form" onSubmit={submit}><label className="search-field search-field--compact"><input aria-label="Toplu stokta ürün ara" onChange={(e)=>setQuery(e.target.value)} placeholder="Ürün adı veya barkod ara" value={query}/></label><div className="bulk-stock-list">{filtered.map((product)=><label key={product.uid}><span><strong>{product.name}</strong><small>{product.barcode}</small></span><input aria-label={`${product.name} giriş miktarı`} inputMode="decimal" onChange={(e)=>setAmounts((current)=>({...current,[product.uid]:e.target.value}))} placeholder="0" value={amounts[product.uid]??""}/></label>)}</div>{error?<p className="form-error" role="alert">{error}</p>:null}<footer className="modal__actions"><button className="button button--secondary" onClick={onClose} type="button">Vazgeç</button><button className="button button--primary" disabled={saving} type="submit">{saving?"Kaydediliyor…":"Tüm girişleri kaydet"}</button></footer></form></Modal>;
+}
